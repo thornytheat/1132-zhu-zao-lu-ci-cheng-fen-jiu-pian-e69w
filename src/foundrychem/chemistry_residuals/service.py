@@ -3,7 +3,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from .contracts import HeatHistory, RecordError, Rejection
-from .analysis import ResidualEstimator, features, eligible, robust_deviation, calibrate, residual
+from .analysis import ResidualEstimator, features, eligible, in_sample_pairs, robust_deviation, calibrate, residual, windowed
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,4 +45,4 @@ def inspect(documents: Iterable[Mapping]) -> Intake:
     return Intake(tuple(accepted), tuple(refused), read_count)
 
 
-from .replay import held_heat_paths, control_variance
+from .replay import VersionTrial, control_variance, held_heat_paths, held_version_paths

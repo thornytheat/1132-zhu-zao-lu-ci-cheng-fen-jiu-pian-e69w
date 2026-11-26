@@ -29,6 +29,10 @@ def eligible(archive, day, *, grade, element):
     return sorted((row for key,row in indexed.items() if key not in conflicting),key=lambda r:(r.heated,r.archive))
 
 
+def windowed(history, day, *, window):
+    return [row for row in history if row.heated>=day-window]
+
+
 def robust_deviation(items):
     center=median(items)
     width=median(abs(item-center) for item in items)*1.4826
@@ -60,3 +64,7 @@ def residual(model, features):
     vector=tuple((x-mu)/sigma for x,mu,sigma in zip(features,model.centers,model.spreads,strict=True))
     estimate=model.offset+fsum(x*w for x,w in zip(vector,model.coefficients,strict=True))
     return estimate,sqrt(fsum(x*x for x in vector))
+
+
+def in_sample_pairs(model, rows):
+    return tuple((row.after,row.before+residual(model,features(row.reclaim,row.mass,row.temp))[0]) for row in rows)

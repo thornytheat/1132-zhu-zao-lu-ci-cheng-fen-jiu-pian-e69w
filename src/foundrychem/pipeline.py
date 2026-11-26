@@ -1,4 +1,6 @@
+from collections import defaultdict
 from hashlib import sha256
+from math import fsum
 from pathlib import Path
 from json import loads
 
@@ -43,6 +45,81 @@ def calibrations(archive, settings):
     return estimates
 
 
+def recent_calibrations(archive, settings):
+    estimates={}
+    for grade, elements in settings["grade_bounds"].items():
+        for element in elements:
+            history=prediction.eligible(archive,settings["day"],grade=grade,element=element)
+            recent=prediction.windowed(history,settings["day"],window=settings["recent_window"])
+            if len(recent)<7:
+                continue
+            fit=prediction.calibrate(recent,penalty=settings["ridge"])
+            estimates[(grade,element)]=(fit,limits.empirical_errors(prediction.in_sample_pairs(fit,recent)))
+    return estimates
+
+
+def select_versions(trials, recent, settings):
+    grouped=defaultdict(list)
+    for trial in trials:
+        grouped[trial.grade,trial.element].append(trial)
+    decisions={}
+    evidence=[]
+    for grade, elements in settings["grade_bounds"].items():
+        for element, bounds in elements.items():
+            key=(grade,element)
+            low,high=bounds
+            full_absolute=[]
+            near_absolute=[]
+            full_missed=0
+            near_missed=0
+            for trial in grouped.get(key,[]):
+                out_of_bounds=not low<=trial.truth<=high
+                versions=(("full",trial.full_estimate,trial.full_distance,trial.full_pairs),
+                          ("near",trial.near_estimate,trial.near_distance,trial.near_pairs))
+                for tag, estimate, distance, pairs in versions:
+                    errors=limits.empirical_errors(pairs)
+                    spec=limits.ElementLimit.parse(dict(element=element,grade=grade,low=low,high=high,predicted=estimate,
+                                                        shift=0,distance=distance,minimum_validation=settings["required_support"]))
+                    passed=limits.check_band(spec,errors,support_distance=settings["distance_limit"])["state"]=="合格区间"
+                    absolute=abs(trial.truth-estimate)
+                    if tag=="full":
+                        full_absolute.append(absolute)
+                        full_missed+=out_of_bounds and passed
+                    else:
+                        near_absolute.append(absolute)
+                        near_missed+=out_of_bounds and passed
+            comparable=len(full_absolute)
+            full_mae=fsum(full_absolute)/comparable if comparable else None
+            near_mae=fsum(near_absolute)/comparable if comparable else None
+            if key not in recent:
+                decision,reason="full","近班训练样本不足"
+            elif comparable<settings["required_support"]:
+                decision,reason="full","可比炉次不足"
+            elif near_mae<full_mae and near_missed<=full_missed:
+                decision,reason="near","平均误差下降且漏报未增加"
+            else:
+                decision,reason="full","误差或漏报未占优"
+            decisions[key]=decision
+            evidence.append({"牌号":grade,"元素":element,"可比炉次":comparable,
+                             "原版平均绝对误差":None if full_mae is None else round(full_mae,6),
+                             "近班平均绝对误差":None if near_mae is None else round(near_mae,6),
+                             "原版漏报":full_missed,"近班漏报":near_missed,
+                             "选定估算":"近班" if decision=="near" else "原版","选定原因":reason})
+    return decisions,evidence
+
+
+def shift_estimates(archive, settings):
+    estimates=calibrations(archive,settings)
+    recent=recent_calibrations(archive,settings)
+    trials=prediction.held_version_paths(archive,first_day=settings["day"]-settings["replay_days"],
+                                         final_day=settings["day"],allowance=settings["ridge"],window=settings["recent_window"])
+    decisions,selection_rows=select_versions(trials,recent,settings)
+    for key, package in recent.items():
+        if decisions.get(key)=="near":
+            estimates[key]=package
+    return estimates,decisions,selection_rows,trials
+
+
 def run(capacity: int | None = None) -> dict:
     config=loads((ROOT/"configs"/"release_shift.json").read_text(encoding="utf-8"))
     total_allowance=config["capacity"] if capacity is None else capacity
@@ -60,7 +137,7 @@ def run(capacity: int | None = None) -> dict:
     cert_totals=materials.mass_by_certificate(approved_certificates,certificate_alerts)
     missing_certificates={record["炉次"] for record in certificate_alerts}
     by_heat={row["heat"]:dict(row,blocked=row["blocked"] or row["heat"] in missing_certificates) for row in material_index}
-    estimates=calibrations(archive.records,config)
+    estimates,version_decisions,selection_rows,version_trials=shift_estimates(archive.records,config)
     expected={key:tuple(bounds) for grade, elements in config["grade_bounds"].items() for element,bounds in elements.items() for key in [(grade,element)]}
     work=[]
     lookup={}
@@ -71,6 +148,7 @@ def run(capacity: int | None = None) -> dict:
     tolerance_records=[]
     requirements=next(iter(config["grade_bounds"].values())).keys()
     missing=assays.coverage(measurements,requirements)
+    version_label={"near":"近班","full":"原版"}
     for sample in measurements:
         heat, element=sample["heat"],sample["element"]
         material=by_heat.get(heat)
@@ -88,7 +166,8 @@ def run(capacity: int | None = None) -> dict:
         lookup[heat,element]=dict(pre_pct=round(sample["pre_pct"],5), predicted=round(value,5), low=decision["low"],high=decision["high"])
         work.append(dict(heat=heat,element=element,grade=grade,state=state,deficit=decision["deficit"],space=decision["space"],
                          mass_kg=material["mass_kg"],priority=decision["risk"]))
-        fit_records.append(dict(炉次=heat,元素=element,模型样本=fit.examples,终检估算=round(value,4),置信距离=round(distance,3),历史偏移=round(drift,4)))
+        fit_records.append(dict(炉次=heat,元素=element,估算版本=version_label[version_decisions[grade,element]],模型样本=fit.examples,
+                                终检估算=round(value,4),置信距离=round(distance,3),历史偏移=round(drift,4)))
         tolerance_records.append(dict(炉次=heat,支持样本=errors.support,**decision))
     formal=dosing.inspect(work)
     verdict, used=dosing.correction_plan(formal.records,config["scale"],total_allowance)
@@ -107,7 +186,8 @@ def run(capacity: int | None = None) -> dict:
             "rows":rows,"series":[dict(label=line["heat"]+"/"+line["element"],value=line["predicted"]) for line in rows if "predicted" in line][:16],
             "stages":[workstep("化验记录",f"{len(measurements)} 组双化验可用，排除 {len(bad_lab)+len(input_assays.rejected)} 条",measurements+bad_lab+[record.evidence() for record in lab_reviews]),
                       workstep("料批追踪",f"确认 {len(material_index)} 炉称重单",list(by_heat.values())+bad_material+approved_certificates+certificate_alerts+certificate_errors+cert_totals),
-                      workstep("残差识别",f"独立拟合 {len(estimates)} 个牌号元素组合",fit_records+prior_check+skipped_trials),
+                      workstep("残差识别",f"独立拟合 {len(estimates)} 个牌号元素组合，近班入选 {sum(1 for choice in version_decisions.values() if choice=='near')} 个",
+                               fit_records+selection_rows+prior_check+skipped_trials+[trial.evidence() for trial in version_trials]),
                       workstep("风险分级",f"复核 {len(tolerance_records)} 条置信范围",tolerance_records),
                       workstep("称料纠偏",f"台架预留 {sum(used.values())}，当班额度 {total_allowance}",rows),
                       workstep("炉前交割",f"全部成分通过 {readiness['交割通过']} 炉",final+[item.evidence() for item in handover]+unlinked)],

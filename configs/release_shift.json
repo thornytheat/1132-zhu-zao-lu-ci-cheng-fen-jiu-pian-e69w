@@ -41,5 +41,6 @@
   },
   "repeat_limit": 0.022,
   "replay_days": 4,
+  "recent_window": 14,
   "ridge": 0.15
 }
